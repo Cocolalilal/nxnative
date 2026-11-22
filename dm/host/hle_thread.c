@@ -19,6 +19,7 @@
 #include <time.h>
 #include <mach/mach.h>
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
 
@@ -72,7 +73,9 @@ typedef struct thr {
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
-    struct thr *next;          // Wait chain
+    struct thr *next, **prev_p;          // Wait chain (g_wait, O(1) doubly-linked unlink)
+    struct thr *bnext, **bprev_p;        // Address/key hash bucket chain (g_wbucket)
+    pthread_override_t wov;              // QoS override lent to lock owner during lock_acquire_for wait
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
@@ -116,23 +119,29 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // G go inside the wait, first lets it go and returns as a spurious wakeup. thr_free waits out a signal still in flight to the thread it frees (sig_pend).
 // DM_WAKE_UNLOCKED=0 signals under G, as before
 enum { WDEF = 8 };
+static pthread_cond_t g_hand_cv = PTHREAD_COND_INITIALIZER;
 static __thread struct thr *t_wdef[WDEF]; static __thread int t_nwdef;
+static __thread struct thr *t_hdef[WDEF]; static __thread int t_nhdef, t_hbcast;
 static int g_wake_unlocked = 1;
 static inline void wake_signal(struct thr *t) { pthread_cond_signal(&t->cv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
+static inline void hand_wake_signal(struct thr *t) { pthread_cond_signal(&t->hcv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
 static inline void g_lock(void) {
     pthread_mutex_lock(&G);
-    if (t_nwdef) die("thread lock: %d wakes still queued from an earlier hold (G let go without g_unlock)", t_nwdef);
+    if (t_nwdef || t_nhdef || t_hbcast) die("thread lock: %d/%d wakes still queued from an earlier hold (G let go without g_unlock)", t_nwdef, t_nhdef);
 }
 static inline void g_unlock(void) {
-    int n = t_nwdef; struct thr *d[WDEF];
+    int n = t_nwdef, hn = t_nhdef, hb = t_hbcast; struct thr *d[WDEF], *hd[WDEF];
     for (int i = 0; i < n; i++) d[i] = t_wdef[i];
-    t_nwdef = 0;
+    for (int i = 0; i < hn; i++) hd[i] = t_hdef[i];
+    t_nwdef = 0; t_nhdef = 0; t_hbcast = 0;
     pthread_mutex_unlock(&G);
     for (int i = 0; i < n; i++) wake_signal(d[i]);
+    for (int i = 0; i < hn; i++) hand_wake_signal(hd[i]);
+    if (hb) pthread_cond_broadcast(&g_hand_cv);
 }
 // Wait on cv holding G (dl: CLOCK_REALTIME deadline, NULL none); as pthread_cond_wait, it may return early, and every caller rechecks its condition in a loop
 static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
-    if (t_nwdef) { g_unlock(); g_lock(); return 0; }   // this hold's wakes first, with G let go: a spurious wakeup to the caller
+    if (t_nwdef || t_nhdef || t_hbcast) { g_unlock(); g_lock(); return 0; }   // this hold's wakes first, with G let go: a spurious wakeup to the caller
     return dl ? pthread_cond_timedwait(cv, &G, dl) : pthread_cond_wait(cv, &G);
 }
 #define MAX_H 4096
@@ -140,6 +149,9 @@ static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
+enum { WBUCKETS = 256 };
+static thr_t *g_wbucket[WBUCKETS];
+static inline unsigned wait_hash(uint64_t a) { a ^= a >> 33; a *= 0xff51afd7ed558ccdull; return (unsigned)((a ^ (a >> 33)) & (WBUCKETS - 1)); }
 
 static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -183,15 +195,20 @@ static int thr_in_handoff(const thr_t *t, const thr_t *self) {
 }
 // Holding G. t stopped running guest code on its core (it blocked, exited or was paused): the threads waiting in a handoff it held look again (dm_yield_to_core_peers).
 // g_hand_cv is for the waiters of the core_preempt mode (DM_PREEMPT), which wait for every runnable higher-priority peer of their core, not only for those they woke
-static pthread_cond_t g_hand_cv = PTHREAD_COND_INITIALIZER;
 static int g_hand_waiters;
 static _Atomic uint64_t g_hand_timeouts;   // timed rechecks, read by the unlocked thread dump
 static void hand_signal(thr_t *t) {
     for (int i = 0; i < t->nhand; i++) {
         thr_t *by = t->hand[i].by;
-        if (by->hwait && by->hand_epoch == t->hand[i].epoch) pthread_cond_signal(&by->hcv);
+        if (by->hwait && by->hand_epoch == t->hand[i].epoch) {
+            if (g_wake_unlocked && t_nhdef < WDEF) { atomic_fetch_add_explicit(&by->sig_pend, 1, memory_order_relaxed); t_hdef[t_nhdef++] = by; }
+            else pthread_cond_signal(&by->hcv);
+        }
     }
-    if (g_hand_waiters) pthread_cond_broadcast(&g_hand_cv);
+    if (g_hand_waiters) {
+        if (g_wake_unlocked) t_hbcast = 1;
+        else pthread_cond_broadcast(&g_hand_cv);
+    }
 }
 // Holding G. t blocked (a guest wait, a timed sleep, YieldToAnyThread): it gave its core back, so it no longer holds the threads whose handoff made it runnable
 static void hand_leave(thr_t *t) { hand_signal(t); t->nhand = 0; t->start_by = NULL; }
@@ -312,15 +329,41 @@ void dm_host_lock(pthread_mutex_t *m) {
 }
 
 // ---------- Wait primitives (called holding G) ----------
+static inline void wbucket_link(thr_t *t) {
+    if (t->wkind < 1 || t->wkind > 3) { t->bnext = NULL; t->bprev_p = NULL; return; }
+    thr_t **head = &g_wbucket[wait_hash(t->wkind == 2 ? t->wkey : t->waddr)];
+    t->bnext = *head; if (*head) (*head)->bprev_p = &t->bnext;
+    t->bprev_p = head; *head = t;
+}
+static inline void wbucket_unlink(thr_t *t) {
+    if (t->bprev_p) {
+        *t->bprev_p = t->bnext;
+        if (t->bnext) t->bnext->bprev_p = t->bprev_p;
+        t->bnext = NULL; t->bprev_p = NULL;
+    }
+}
+static inline void wait_link(thr_t *t) {
+    t->next = g_wait; if (g_wait) g_wait->prev_p = &t->next;
+    t->prev_p = &g_wait; g_wait = t;
+    wbucket_link(t);
+}
 static void wait_unlink(thr_t *t) {
-    for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
-    t->next = NULL;
+    if (t->wov) { pthread_override_qos_class_end_np(t->wov); t->wov = NULL; }
+    wbucket_unlink(t);
+    if (t->prev_p) {
+        *t->prev_p = t->next;
+        if (t->next) t->next->prev_p = t->prev_p;
+        t->next = NULL; t->prev_p = NULL;
+    } else {
+        for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; if (t->next) t->next->prev_p = p; break; }
+        t->next = NULL;
+    }
 }
 // Pick a waiter in kernel order: numerically lower priority first, at equal priority the earlier registered first (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
 static uint64_t g_wseq;
 static thr_t *pick(int kind, uint64_t a) {
     thr_t *b = NULL;
-    for (thr_t *t = g_wait; t; t = t->next) {
+    for (thr_t *t = g_wbucket[wait_hash(a)]; t; t = t->bnext) {
         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
     }
@@ -351,7 +394,7 @@ static void wake(thr_t *t, int64_t res) {
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT.
 // Relative timeouts use host time even in replay: this wait may hold up the next present that advances the guest clock.
 static int64_t block(thr_t *t, int kind, int64_t ns) {
-    t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
     struct timespec dl;
@@ -370,12 +413,18 @@ static inline uint64_t ld64(uint64_t a) { return __atomic_load_n((uint64_t *)a, 
 static inline void st32(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)a, v, __ATOMIC_SEQ_CST); }
 static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic_compare_exchange_n((uint32_t *)a, exp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
 
+static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+
 // Release the lock at addr: hand it to the first thread waiting on it, or clear it to zero (holding G)
 static void lock_handoff(uint64_t addr) {
-    thr_t *w = pick(1, addr); int more = 0;
+    thr_t *w = NULL; int count = 0;
+    for (thr_t *t = g_wbucket[wait_hash(addr)]; t; t = t->bnext) {
+        if (t->wkind != 1 || t->waddr != addr) continue;
+        count++;
+        if (!w || t->prio < w->prio || (t->prio == w->prio && t->wseq < w->wseq)) w = t;
+    }
     if (!w) { st32(addr, 0); return; }
-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
-    st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
+    st32(addr, w->wtag | (count > 1 ? WAITERS_BIT : 0));
     wake(w, 0);
 }
 // Make t take the lock at addr: if free, it gets it directly and is woken, otherwise set the waiters bit and turn into a lock wait (holding G)
@@ -385,8 +434,14 @@ static void lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return; } continue; }
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
+    wbucket_unlink(t);
     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+    wbucket_link(t);
+    if (g_qos_map && !t->wov) {
+        thr_t *o = h_peek(v & ~WAITERS_BIT, O_THREAD);
+        if (o && o->pt && !o->exited && t->qos > o->qos) t->wov = pthread_override_qos_class_start_np(o->pt, (qos_class_t)t->qos, 0);
+    }
 }
 
 // ---------- Threads ----------
@@ -396,13 +451,26 @@ void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c: the single place that sets the per-thread TSD slots (x18, TLS, TLR)
 void guest_thread_set_id(uint64_t id);   // thread.c: the thread's ID in its TLR
 void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and the stack its SVCs run on
-// Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
-// whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
-// above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
-static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+static int host_p_cores(void) {
+    static int p = -1;
+    if (p < 0) {
+        int v = 0; size_t sz = sizeof v;
+        if (sysctlbyname("hw.perflevel0.logicalcpu", &v, &sz, NULL, 0) != 0 || v <= 0) {
+            sz = sizeof v;
+            if (sysctlbyname("hw.logicalcpu", &v, &sz, NULL, 0) != 0 || v <= 0) v = 4;
+        }
+        p = v;
+    }
+    return p;
+}
+// Switch priority → QoS class (DM_QOS_MAP=1; auto-enabled on <=2 P-core AMP chips like A18 Pro 2P+4E so priority >44 background threads do not starve the 2 P-cores).
+// Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated (48 on <=2 P-cores, 59 otherwise), above that utility; DM_QOS_EDGES=e1,e2 moves them.
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
-    if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES");
+    int low_p = host_p_cores() <= 2;
+    g_qos_map = e && *e ? atoi(e) != 0 : low_p;
+    if (low_p) g_qos_e2 = 48;
+    if (d && *d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
 }
 int dm_qos_map_on(void) { return g_qos_map; }
@@ -442,6 +510,7 @@ static void *thread_main(void *p) {
 }
 static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads chain and free
     for (int i = 0; i < t_nwdef; ) if (t_wdef[i] == t) { atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[i] = t_wdef[--t_nwdef]; } else i++;   // its own list: nothing left to wake
+    for (int i = 0; i < t_nhdef; ) if (t_hdef[i] == t) { atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_relaxed); t_hdef[i] = t_hdef[--t_nhdef]; } else i++;
     while (atomic_load_explicit(&t->sig_pend, memory_order_acquire)) sched_yield();   // another waker's signal after its unlock (it needs no G)
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
     for (thr_t *u = g_all; u; u = u->all)   // no handoff entry may point at the freed object (note_runnable reads the waker's epoch)
@@ -907,7 +976,8 @@ static void yield_spin_init(void) {
     e = getenv("DM_YIELD_CLOCK"); g_yield_clock = e && *e ? atoi(e) : 2;
     if (g_yield_clock != 2) LOG("DM_YIELD_CLOCK=%d: yield loops that read the clock %s", g_yield_clock, g_yield_clock ? "back off from their start, with no sleep to a predicted end" : "back off after the start, as other yields");
     e = getenv("DM_SPIN"); const char *p = getenv("DM_SPIN_POLL");
-    g_spin_poll_ns = (p && *p ? strtoull(p, 0, 10) : 2000) * 1000; g_spin_on = !(e && *e && atoi(e) == 0);
+    uint64_t dflt_us = host_p_cores() <= 2 ? 500 : 2000;
+    g_spin_poll_ns = (p && *p ? strtoull(p, 0, 10) : dflt_us) * 1000; g_spin_on = !(e && *e && atoi(e) == 0);
     if (!g_spin_on) LOG("DM_SPIN=0: spin waits do not yield or sleep");
     else if (p && *p) LOG("DM_SPIN_POLL: spin waits poll for %llu µs, then yield", (unsigned long long)(g_spin_poll_ns / 1000));
 }
@@ -1346,7 +1416,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         uint64_t key = regs[0]; int cnt = (int)regs[1], n = 0;
         g_lock();
         for (thr_t *w; (cnt <= 0 || n < cnt) && (w = pick(2, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);   // In kernel order; once turned into a lock wait or woken it is no longer kind 2
-        int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+        int left = 0; for (thr_t *w = g_wbucket[wait_hash(key)]; w; w = w->bnext) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
         if (!left) st32(key, 0);
         g_unlock();
         regs[0] = 0; return 1;
@@ -1371,7 +1441,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
         g_lock();
-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        int nw = 0; for (thr_t *w = g_wbucket[wait_hash(addr)]; w; w = w->bnext) if (w->wkind == 3 && w->waddr == addr) nw++;
         int64_t r = 0;
         if (type != 0) {
             int32_t nv = val + 1;

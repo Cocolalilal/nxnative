@@ -447,16 +447,21 @@ static void guest_file_sweep(void) {
     if (!g_gf_punch) return;
     size_t pg = (size_t)getpagesize(), nw = g_alias_cap / pg / 64 + 1;
     pthread_mutex_lock(&g_map_lock);
+    uintptr_t run_lo = 0, run_hi = 0;
     for (size_t w = 0; w < nw; w++) {
-        uint64_t a = g_alias_aged[w];
-        while (a) {   // runs of set bits in the word, each punched as one range
+        uint64_t a = g_alias_aged[w], r = g_alias_rel[w];
+        if (!(a | r)) continue;
+        while (a) {   // runs of set bits in the word, fused across consecutive words
             unsigned b = (unsigned)__builtin_ctzll(a), e = b; while (e < 64 && (a >> e & 1)) e++;
-            guest_file_punch((uintptr_t)g_alias + (w * 64 + b) * pg, (uintptr_t)g_alias + (w * 64 + e) * pg);
+            uintptr_t lo = (uintptr_t)g_alias + (w * 64 + b) * pg, hi = (uintptr_t)g_alias + (w * 64 + e) * pg;
+            if (run_hi && lo == run_hi) run_hi = hi;
+            else { if (run_hi) guest_file_punch(run_lo, run_hi); run_lo = lo; run_hi = hi; }
             a &= e == 64 ? 0 : ~UINT64_C(0) << e;
         }
-        g_alias_rel[w] &= ~g_alias_aged[w];
+        g_alias_rel[w] = r & ~g_alias_aged[w];
         g_alias_aged[w] = g_alias_rel[w];
     }
+    if (run_hi) guest_file_punch(run_lo, run_hi);
     pthread_mutex_unlock(&g_map_lock);
 }
 // A hole-free read / write of guest heap bytes for the cheat VM (hle_cheats.c): under g_map_lock no concurrent SetHeapSize
