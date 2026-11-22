@@ -114,10 +114,16 @@ _dm_gate:
     mov x1, sp                // regs
     bl _gate_dispatch
     ldr x9, [sp, #784]
+    mrs x10, fpcr
+    cmp x9, x10
+    b.eq 2f
     msr fpcr, x9
-    ldr x9, [sp, #776]
+2:  ldr x9, [sp, #776]
+    mrs x10, fpsr
+    cmp x9, x10
+    b.eq 3f
     msr fpsr, x9
-    ldr x9, [sp, #768]
+3:  ldr x9, [sp, #768]
     msr nzcv, x9
     ldp q0, q1, [sp, #256]
     ldp q2, q3, [sp, #288]

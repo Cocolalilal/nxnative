@@ -367,10 +367,19 @@ def site_plain(ins):
     dlt = sp_delta(ins)
     save = -16 if dlt == 0 else -112          # Instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
     assert dlt == 0 or dlt >= -96, f'sp delta {dlt} at {ins.address:x}'
+    m = ins.mnemonic
+    ro = (m in ('str', 'strb', 'strh', 'stur', 'sturb', 'sturh') and not ins.writeback) or m in ('cmp', 'cmn', 'tst')
+    wo = False
+    if not ro and m in SELECT_WRITES and not ins.writeback:
+        dst, _, sources = ins.op_str.partition(',')
+        if num(dst) == 18:
+            reads, _ = regset(ins)
+            wo = not any(num(name) == 18 for name in reads | set(re.findall(r'\b[xw]\d+\b', sources)))
     start = here()
-    emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+    emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')
+    if not wo: emit(LDRX(S, T))
     emit(subst(ins, S))
-    emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
+    if not ro: emit(STRX(S, T))                 # Always write back unless proven read-only: capstone can miss reporting a write (the adds w18 instance)
     emit(LDP(S, T, 31, save - dlt)); emit(BX(here(), ins.address + 4))
     return start
 
@@ -577,13 +586,15 @@ def site_slot_copy(ins, src, dst):
     emit(BX(here(), ins.address + 4))
     return start
 
-def site_sysreg_read(ins, kind):
+def site_sysreg_read(ins, kind, temp=None):
     """mrs xN, tpidr_el0 / tpidrro_el0 → xN = thread slot value."""
     N = ins.bytes[0] & 31
     if N == 18: return site_slot_copy(ins, kind, 'K18')
-    tmp = 16 if N != 16 else 17
+    tmp = temp if temp is not None else (16 if N != 16 else 17)
     start = here()
-    emit(STUR(tmp, 31, -16)); emit(MRS_TPIDRRO(N)); emit_slot_addr(N, tmp, kind); emit(LDRX(N, N)); emit(LDUR(tmp, 31, -16))   # tmp is saved by borrowing the red zone
+    if temp is None: emit(STUR(tmp, 31, -16))
+    emit(MRS_TPIDRRO(N)); emit_slot_addr(N, tmp, kind); emit(LDRX(N, N))
+    if temp is None: emit(LDUR(tmp, 31, -16))   # tmp is saved by borrowing the red zone
     emit(BX(here(), ins.address + 4))
     return start
 
@@ -601,9 +612,8 @@ def site_tpidr_write(ins):
 
 def emit_gate_call():
     """Common section of a gate block (right after stp x29,x30,[sp,#-16]! and before blr x30): x30 = the gate address in thread slot KGATE.
-        Fetching the slot through the key page needs a second register to be borrowed; x29 is borrowed and then immediately restored from the stack: the x29 saved by _dm_gate must be
-        the guest's original value, since the crash backtrace walks the x29 chain."""
-    emit(MRS_TPIDRRO(30)); emit_slot_addr(30, 29, 'KGATE'); emit(LDRX(30, 30)); emit(LDRX(29, 31))
+        x29 is borrowed as address scratch; _dm_gate_stubs overwrites x29 with x30 immediately on entry and _dm_gate loads the guest's x29 from [sp]."""
+    emit(MRS_TPIDRRO(30)); emit_slot_addr(30, 29, 'KGATE'); emit(LDRX(30, 30))
 
 def site_gate(ins, kind, arg):
     """svc / mrs cntpct_el0 → host gate. The gate address is taken from thread slot KGATE; the gate looks up gates.tsv by return point (the address of this block's ldp)."""
@@ -1292,6 +1302,7 @@ def half_pads(fa, fb, insl, at, base):
     if not tgt or any(t < base or (t - base) % 4 for t in tgt): return None
     return max(t - base for t in tgt) // 4 + 1
 selects = {}
+sysreg_temps = {}
 function_ends = dict(nso_code.fde_ranges(IMG))
 for fa, fb in funcs:
     insl = disasm_fn(fa, fb)
@@ -1301,11 +1312,16 @@ for fa, fb in funcs:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
     for j, ins in enumerate(insl):
-        if ins.mnemonic == 'csel' and fa in function_ends and ins.address < function_ends[fa] <= fb and ins.address not in done:
-            if args := select_x18(ins):
+        if fa in function_ends and ins.address < function_ends[fa] <= fb and ins.address not in done:
+            if ins.mnemonic == 'csel':
+                if args := select_x18(ins):
+                    if by_address is None: by_address = {p.address: p for p in insl}
+                    temp = select_scratch(ins.address, by_address, function_ends[fa], args[0])
+                    if temp is not None: selects[ins.address] = args, temp
+            elif (ka := kinds.get(ins.address)) and ka[0] in ('tpidr_r', 'tpidrro_r') and ka[1] != 18:
                 if by_address is None: by_address = {p.address: p for p in insl}
-                temp = select_scratch(ins.address, by_address, function_ends[fa], args[0])
-                if temp is not None: selects[ins.address] = args, temp
+                temp = select_scratch(ins.address, by_address, function_ends[fa], ka[1])
+                if temp is not None: sysreg_temps[ins.address] = temp
         if ins.mnemonic == 'br' and ins.op_str == 'x18':
             base = width = None
             # 16 instructions back, as for the offset-table form: Hades main+0x1135d0 has six vector moves between the add and the br, which put its adr x18 nine back
@@ -1431,8 +1447,8 @@ for a in sorted(kinds):
         elif a in selects: st = site_select(ins, *selects[a]); stat('select')
         elif m in ('ret', 'b', 'bl') or (m == 'ldr' and '[' not in ins.op_str): raise RuntimeError(f'{a:x} {m} {ins.op_str}')
         else: st = site_plain(ins); stat('plain')
-    elif k == 'tpidr_r': st = site_sysreg_read(ins, 'KTLS'); stat(k)
-    elif k == 'tpidrro_r': st = site_sysreg_read(ins, 'KTLR'); stat(k)
+    elif k == 'tpidr_r': st = site_sysreg_read(ins, 'KTLS', sysreg_temps.get(a)); stat(k)
+    elif k == 'tpidrro_r': st = site_sysreg_read(ins, 'KTLR', sysreg_temps.get(a)); stat(k)
     elif k == 'tpidr_w': st = site_tpidr_write(ins); stat(k)
     elif k == 'svc': st = site_gate(ins, 'svc', arg); stat(k)
     elif k in ('cntpct', 'cntvct'): st = site_gate(ins, k, arg); stat(k)
