@@ -9,9 +9,12 @@
 import atexit, os, shutil, subprocess, sys, tempfile, threading
 
 SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturecube_array', 'depth2d', 'depth2d_array', 'depthcube', 'depthcube_array')
+SAMPLED_TYPED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube')
 WRITTEN = ('texture2d', 'texture2d_array', 'texture3d')
 CLASSES = ([f'metal::{k}<float, metal::access::sample, metal::memory_coherence_{c}>' for k in SAMPLED for c in ('threadgroup', 'device')] +
-           [f'metal::{k}<float, metal::access::write, metal::memory_coherence_threadgroup>' for k in WRITTEN])   # what shaders of eight games instantiated (-ftime-trace): float, sampled or written
+           [f'metal::{k}<{t}, metal::access::sample, metal::memory_coherence_{c}>' for k in SAMPLED_TYPED for t in ('half', 'uint', 'int') for c in ('threadgroup', 'device')] +
+           [f'metal::{k}<{t}, metal::access::read, metal::memory_coherence_{c}>' for k in ('texture2d', 'texture2d_array', 'texture3d') for t in ('float', 'uint', 'int') for c in ('threadgroup', 'device')] +
+           [f'metal::{k}<{t}, metal::access::write, metal::memory_coherence_threadgroup>' for k in WRITTEN for t in ('float', 'uint', 'int')])   # what shaders instantiate (-ftime-trace): float/half/uint/int, sampled/read/written
 HEADER = '#include <metal_stdlib>\n#include <simd/simd.h>\n' + ''.join(f'static_assert(sizeof({c}) > 0);\n' for c in CLASSES)
 PROBE = '''#include <metal_stdlib>
 #include <simd/simd.h>
