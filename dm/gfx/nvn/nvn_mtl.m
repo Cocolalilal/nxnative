@@ -1308,7 +1308,7 @@ static void mtl_init_once(void) {
     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
     MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
-    pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
+    pad.maxTextureBindCount = 2; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
     g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
     for (int i = 0; i < 3; i++) {
@@ -4228,6 +4228,23 @@ static int tex_2d_size_exceeds_limit(const tex_t *t) {
     // Apple10 raised the 2D limit to 32768. Keep the existing bounds for other targets.
     return size > 32768 || t->d.target != NVN_TEXTURE_TARGET_2D || ![g_dev supportsFamily:MTLGPUFamilyApple10];
 }
+int nvn_sparse_pool(const void *pool);
+static unsigned tex_mip_skip(const tex_t *t, int packaged) {
+    static int skip = -1;
+    if (skip < 0) {
+        const char *e = getenv("DM_TEX_MIP_SKIP");
+        skip = e ? atoi(e) : 0;
+        if (skip < 0) skip = 0;
+        if (skip > 2) skip = 2;
+        if (skip) MLOG("texture mip skip (DM_TEX_MIP_SKIP=%d): packaged 2D block-compressed textures >= 512x512 skip top %d mip(s)", skip, skip);
+    }
+    if (!skip || !packaged || !t->has_layout || t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || !fmt_compressed(t->d.format)) return 0;
+    if (t->pool && nvn_sparse_pool(t->pool)) return 0;
+    if (t->d.width < 512 || t->d.height < 512 || t->d.levels <= 2) return 0;
+    unsigned s = (unsigned)skip;
+    if (s >= t->d.levels - 1) s = t->d.levels - 2;
+    return s;
+}
 static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     uint32_t pf = 0; uint8_t swz[4];
     if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) { RED_ONCE(0, "texture format %#x has no Metal equivalent (first case)", t->d.format); return nil; }
@@ -4235,8 +4252,9 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     if (tex_2d_size_exceeds_limit(t) || t->d.depth > 2048) { RED_ONCE(71, "texture size exceeds Metal limits: %u×%u×%u levels %u format %#x target %d (first case ser=%llu)", t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.format, t->d.target, (unsigned long long)t->serial); return nil; }
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.pixelFormat = (MTLPixelFormat)pf;
-    d.width = t->d.width ? t->d.width : 1; d.height = t->d.height ? t->d.height : 1; d.depth = 1; d.arrayLength = 1;
-    d.mipmapLevelCount = t->d.levels ? t->d.levels : 1;
+    unsigned ms = tex_mip_skip(t, packaged);
+    d.width = t->d.width ? MAX(t->d.width >> ms, 1u) : 1; d.height = t->d.height ? MAX(t->d.height >> ms, 1u) : 1; d.depth = 1; d.arrayLength = 1;
+    d.mipmapLevelCount = t->d.levels > ms ? t->d.levels - ms : 1;
     switch (t->d.target) {
         // 1D / 1D array are created as one-row 2D / 2D array textures: translated shaders never declare texture1d (0 in all five games' libraries) and always sample them as 2D; a Metal 1D texture bound to a texture2d argument is a type mismatch with undefined reads.
         // Super Mario 3D World + Bowser's Fury's material shaders sample 64x1 R32F 1D lookup tables heavily every frame (on Maxwell a 2D sample of a 1D texture reads that one row)
@@ -4970,15 +4988,16 @@ static int g_partial_upload_on = -1;
 static uint8_t *pkg_written(const tex_t *t, const void *span, uint64_t since, unsigned levels, unsigned layers, unsigned *nup) {
     if (g_partial_upload_on < 0) { const char *e = getenv("DM_NVN_PARTIAL_UPLOAD"); g_partial_upload_on = !e || atoi(e); }
     if (!g_partial_upload_on) return NULL;
+    unsigned ms = tex_mip_skip(t, 1);
     nvn_texlayout L; nvn_tex_layout(&t->d, &L);
-    if (!span || !levels || levels > 16 || levels > t->d.levels || !L.layer_size || L.size != t->L.size || L.layer_size != t->L.layer_size || (uint64_t)layers * L.layer_size != L.size) return NULL;
+    if (!span || !levels || levels + ms > 16 || levels + ms > t->d.levels || !L.layer_size || L.size != t->L.size || L.layer_size != t->L.layer_size || (uint64_t)layers * L.layer_size != L.size) return NULL;
     uint8_t *need = calloc((size_t)levels * layers, 1); if (!need) return NULL;
-    uint64_t lo[17]; for (unsigned l = 0; l <= levels; l++) lo[l] = l < t->d.levels ? nvn_tex_level_offset(&t->d, l) : L.layer_size;
+    uint64_t lo[19]; for (unsigned l = 0; l <= levels + ms; l++) lo[l] = l < t->d.levels ? nvn_tex_level_offset(&t->d, l) : L.layer_size;
     *nup = 0;
     for (unsigned y = 0; y < layers; y++) {
         const uint8_t *m = (const uint8_t *)t->mem + (uint64_t)y * L.layer_size;
         if (!nvn_dirty_since_span(span, m, L.layer_size, since)) continue;
-        for (unsigned l = 0; l < levels; l++) if (lo[l + 1] <= lo[l] || nvn_dirty_since_span(span, m + lo[l], lo[l + 1] - lo[l], since)) { need[l * layers + y] = 1; ++*nup; }
+        for (unsigned l = 0; l < levels; l++) if (lo[l + ms + 1] <= lo[l + ms] || nvn_dirty_since_span(span, m + lo[l + ms], lo[l + ms + 1] - lo[l + ms], since)) { need[l * layers + y] = 1; ++*nup; }
     }
     return need;
 }
@@ -4998,10 +5017,11 @@ static int tex_cpu_wait(const tex_t *t) {
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, MTLTextureUsage keep, id<MTLTexture> prev, const void *span, uint64_t since, unsigned *taken) {
     MTLTextureDescriptor *d = tex_desc(t, 1);
     if (!d) return nil;
+    unsigned ms = tex_mip_skip(t, 1);
     d.usage |= keep & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
     int rb_shift = rb_packed_shift(t->d.format);   // the RGB565 family is repacked into Metal's order on the CPU (rb_packed_shift)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;   // linear storage no view could take (linear_fit): its rows are copied on the CPU
-    int direct = !linear && !rb_shift && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && nvn_deswz_gpu_direct_supported(&t->d);
+    int direct = !ms && !linear && !rb_shift && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && nvn_deswz_gpu_direct_supported(&t->d);
     if (direct) d.usage |= MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
     id<MTLTexture> mt = reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height && reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType
                         && (reuse.usage & d.usage) == d.usage
@@ -5028,7 +5048,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (need && taken) *taken = nimg - nup;
     size_t total = 0;
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
-        uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
+        uint32_t w, h, z; tex_lsize(t, l + ms, &w, &h, &z);
         unsigned n = layers; if (need) { n = 0; for (unsigned y = 0; y < layers; y++) n += need[l * layers + y]; }
         total += (size_t)((w + bw - 1) / bw) * bpb * ((h + bh - 1) / bh) * z * n;
     }
@@ -5088,14 +5108,15 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         }
         size_t off = 0; int enc_ok = g_up_ce != nil && mb != NULL, nb0 = g_nup_blits, deswz_bound = 0;
         for (unsigned l = 0; enc_ok && l < d.mipmapLevelCount; l++) {
-            uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
+            unsigned sl = l + ms;
+            uint32_t w, h, z; tex_lsize(t, sl, &w, &h, &z);
             size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
             nvn_deswz_level g; int have_geom = 0;
             for (unsigned y = 0; y < layers; y++) {
                 if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
                 if (!deswz_bound) { nvn_deswz_gpu_bind_m4(g_up_ce, g_up_ct, (__bridge id<MTLBuffer>)mb, stg, sparse); deswz_bound = 1; }
                 if (!have_geom) {
-                    if (nvn_deswz_gpu_level_geom(&t->d, l, &g)) { enc_ok = 0; break; }
+                    if (nvn_deswz_gpu_level_geom(&t->d, sl, &g)) { enc_ok = 0; break; }
                     have_geom = 1;
                 }
                 size_t poff; id<MTLBuffer> params = up_param_alloc(&poff);   // Metal 4 has no setBytes: the parameter block of each deswizzle is cut from a shared block (no new GPU buffer each time)
@@ -5135,7 +5156,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     size_t off = 0;
     int zb = zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94; if (zb) { g_zb_ser = t->serial; g_zb_n = (int)MIN(d.mipmapLevelCount, 16u); memset(g_zb, 0, sizeof g_zb); memset(g_zb_tot, 0, sizeof g_zb_tot); }
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
-        uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
+        unsigned sl = l + ms;
+        uint32_t w, h, z; tex_lsize(t, sl, &w, &h, &z);
         size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
         for (unsigned y = 0; y < layers; y++) {
             if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
@@ -5143,7 +5165,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 size_t srow = tex_linear_row(t);
                 if (l || y || z != 1 || srow < pitch || srow * rows > t->L.size) { RED_ONCE(153, "linear texture upload: %ux%u format %#x target %d levels %u is not one 2D level of rows (stride %zu)", t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, srow); break; }
                 for (size_t r = 0; r < rows; r++) memcpy((uint8_t *)stg.contents + off + r * pitch, src + r * srow, pitch);
-            } else if (nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+            } else if (nvn_deswizzle(&t->d, sl, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
             if (rb_shift) rb_swap_rows((uint8_t *)stg.contents + off, pitch, rows, z, pitch, pitch * rows, rb_shift);
             if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = pitch * rows * z / 16;
                 for (size_t i = 0; i < nb; i++) g_zb[l] += !(q[2 * i] | q[2 * i + 1]);
@@ -10119,7 +10141,7 @@ static void *tex_by_id_ref(int tid) {
         }
         // The view's levels count from the texture's level 0, which a sparse texture's host texture may start past (tex_level_shift): Resident Evil 4's streamed 512x512 and 1024x1024
         // textures, with only their two or three smallest levels mapped, are sampled through views of levels 1 + 0 and 2 + 0, which read past the host texture's one level and were left out
-        NSUInteger lb = tex_level_shift(&rp->t, base), n = base.mipmapLevelCount + lb;
+        NSUInteger lb = tex_level_shift(&rp->t, base) + tex_mip_skip(&rp->t, rp->view_pkg), n = base.mipmapLevelCount + lb;
         NSUInteger l0 = r.v.set_levels ? r.v.base_level : 0;
         if (l0 >= n) { RED_ONCE(109, "texture view id %d starts at mip %lu beyond %lu levels", tid, (unsigned long)l0, (unsigned long)n); return NULL; }
         NSUInteger nl = r.v.set_levels && r.v.nlevels ? r.v.nlevels : n - l0;
@@ -25111,8 +25133,18 @@ void mtl_present_test_hold(id<MTLSharedEvent> ev, uint64_t v) {
 // BT.2020 it would be shown as authored, less saturated than the other modes. Not a PQ layer (RGB10A2 with ITUR_2100_PQ): there EDR 1.0 is fixed at 100 nits and the output scale is
 // ignored for normalized formats (CAEDRMetadata.h), so the paper white vi reports could not be the screen's SDR white. EDR 1.0 is that paper white, MTL_HDR_PAPER_WHITE: vi's peak is
 // the screen's headroom x 203 nits, so the game's own tone map targets the range the screen has now
-enum { ROUTE_COPY, ROUTE_ITM, ROUTE_PQ_LINEAR, ROUTE_PQ_SDR, ROUTE_N };
-static const char *const k_route_fn[ROUTE_N] = {"fs", "fs_hdr_itm", "fs_pq_linear", "fs_pq_to_sdr"};
+enum { ROUTE_COPY, ROUTE_ITM, ROUTE_PQ_LINEAR, ROUTE_PQ_SDR, ROUTE_FG, ROUTE_N };
+static const char *const k_route_fn[ROUTE_N] = {"fs", "fs_hdr_itm", "fs_pq_linear", "fs_pq_to_sdr", "fs_fg"};
+static id<MTLTexture> g_fg_prev;
+static int fg_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_METALFX_FG");
+        v = e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "metalfx"));
+        if (v) MLOG("present frame interpolation (DM_METALFX_FG): enabled");
+    }
+    return v;
+}
 enum { HDR_LAYER_SDR, HDR_LAYER_HDR };   // front_layer_hdr's modes (front.h)
 // DM_HDR as 0, 1 or 2 (anything else is 0): read from the launch environment until a front end's menu or DM_CTL overrides it atomically (no concurrent setenv)
 static _Atomic int g_hdr_req = -1;
@@ -25786,17 +25818,28 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     MTLViewport vp = present_fit(src, crop, r, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = atomic_load_explicit(&g_origin_ll, memory_order_relaxed), wrote = 0;
+    int use_fg = route == ROUTE_COPY && fg_on() && fx == &g_fx_present;
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
+    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, !use_fg && direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
              !direct_ok ? "DM_FX_DIRECT=0" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
              (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat, (unsigned long)dst.usage, (unsigned long)up.width, (unsigned long)up.height); }
     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+    int blend_fg = 0;
+    if (use_fg) {
+        if (g_fg_prev && g_fg_prev != tex && g_fg_prev.width == tex.width && g_fg_prev.height == tex.height && g_fg_prev.pixelFormat == tex.pixelFormat) {
+            pthread_mutex_lock(&g_res_mu);
+            int prev_res = [g_res_objects containsObject:g_fg_prev.parentTexture ? g_fg_prev.parentTexture : g_fg_prev];
+            pthread_mutex_unlock(&g_res_mu);
+            if (prev_res) blend_fg = 1;
+        }
+    }
+    if (blend_fg) ps = present_pipeline(dst.pixelFormat, ROUTE_FG);
     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
@@ -25807,6 +25850,8 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
     [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
     [g_present_args setTexture:tex.gpuResourceID atIndex:0];
+    if (blend_fg) [g_present_args setTexture:g_fg_prev.gpuResourceID atIndex:1];
+    if (use_fg) g_fg_prev = tex;
     [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
     present_uniforms(uvb.contents, tex, r, flipped, route);
     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);

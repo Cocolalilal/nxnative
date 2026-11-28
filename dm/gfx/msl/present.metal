@@ -71,6 +71,9 @@ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) 
     return float4(sum.rgb, 1.0);
 }
 fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return src_sample(in, t, s, c); }
+fragment float4 fs_fg(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prev [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    return float4(mix(src_sample(in, prev, s, c).rgb, src_sample(in, t, s, c).rgb, 0.5f), 1.0f);
+}
 
 // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
 constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
