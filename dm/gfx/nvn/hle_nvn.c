@@ -94,17 +94,32 @@ void nvn_serial_floor(uint64_t s) { uint64_t c = atomic_load(&g_serial); while (
 static unsigned g_nsem;                          // Number of semantic implementations (filled by nvn_init_slots)
 #define OLOG(...) do { if (g_log) LOG("[nvn] " __VA_ARGS__); } while (0)
 
+static uint16_t g_nvn_sorted[NVN_NFUNC];
+static int nvn_idx_cmp(const void *a, const void *b) {
+    return strcmp(nvn_names[*(const uint16_t *)a], nvn_names[*(const uint16_t *)b]);
+}
+static int nvn_find_idx(const char *name) {
+    if (!name) return -1;
+    int lo = 0, hi = NVN_NFUNC - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        int c = strcmp(nvn_names[g_nvn_sorted[mid]], name);
+        if (c == 0) return g_nvn_sorted[mid];
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
 static void nvn_init_slots(void) {
     static int done; if (done) return; done = 1;
     g_log = getenv("DM_NVN_LOG") != NULL;
+    for (unsigned i = 0; i < NVN_NFUNC; i++) { nvn_slot[i].fn = (void *)nvn_unimpl_entry; g_nvn_sorted[i] = (uint16_t)i; }
+    qsort(g_nvn_sorted, NVN_NFUNC, sizeof *g_nvn_sorted, nvn_idx_cmp);
     unsigned long sz;
     const nvn_impl *im = (const nvn_impl *)getsectiondata(&_mh_execute_header, "__DATA", "swnvn", &sz);
     unsigned nim = im ? (unsigned)(sz / sizeof *im) : 0, hit = 0;
-    for (unsigned i = 0; i < NVN_NFUNC; i++) nvn_slot[i].fn = (void *)nvn_unimpl_entry;
     for (unsigned k = 0; k < nim; k++) {
-        unsigned i = 0;
-        while (i < NVN_NFUNC && strcmp(nvn_names[i], im[k].name)) i++;
-        if (i == NVN_NFUNC) die("NVN implementation %s is not in main's name table", im[k].name);
+        int i = nvn_find_idx(im[k].name);
+        if (i < 0) die("NVN implementation %s is not in main's name table", im[k].name);
         nvn_slot[i].fn = im[k].fn; hit++;
     }
     g_nsem = hit;
@@ -112,8 +127,8 @@ static void nvn_init_slots(void) {
 
 static void *nvn_lookup(const char *name) {
     nvn_init_slots();
-    for (unsigned i = 0; i < NVN_NFUNC; i++)
-        if (!strcmp(nvn_names[i], name)) return nvn_counting() ? nvn_thunk[i] : nvn_thunk_fast[i];
+    int i = nvn_find_idx(name);
+    if (i >= 0) return nvn_counting() ? nvn_thunk[i] : nvn_thunk_fast[i];
     LOG("[RED] NVN address lookup of an unknown name: %s", name ? name : "(null)");
     return NULL;
 }
@@ -2086,7 +2101,7 @@ static _Atomic int g_archive_handoff;
 static _Atomic(const char *) g_drain_step;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
-static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
+static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); if (--g_inflight_api == 0 && (g_susp || g_draining)) pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
 void dm_gfx_enter(void) { gfx_enter(); }   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
 void dm_gfx_leave(void) { gfx_leave(); }
 __attribute__((weak)) void dm_vk_drain(void) {}   // dm/gfx/vk/hle_vk.m: wait for the Vulkan layer's queue (the graphics unit tests do not link it)
@@ -2195,21 +2210,34 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPopDebugGroupId",
     "nvnCommandBufferInsertDebugMarkerStatic",
 };
+static int nvn_is_small_stack_safe(const char *s) {
+    if (!strncmp(s, "nvnCommandBuffer", 16)) return 1;
+    if (!strncmp(s, "nvnColorState", 13) || !strncmp(s, "nvnChannelMaskState", 19) || !strncmp(s, "nvnBlendState", 13) ||
+        !strncmp(s, "nvnDepthStencilState", 20) || !strncmp(s, "nvnPolygonState", 15) || !strncmp(s, "nvnMultisampleState", 19) ||
+        !strncmp(s, "nvnVertexAttribState", 20) || !strncmp(s, "nvnVertexStreamState", 20) || !strncmp(s, "nvnTextureView", 14) ||
+        !strncmp(s, "nvnBufferBuilder", 16) || !strncmp(s, "nvnSamplerBuilder", 17)) return 1;
+    if (!strncmp(s, "nvnTextureBuilderSet", 20) || !strncmp(s, "nvnTextureBuilderGet", 20))
+        return strcmp(s, "nvnTextureBuilderGetStorageSize") && strcmp(s, "nvnTextureBuilderGetStorageAlignment") && strcmp(s, "nvnTextureBuilderGetRawStorageClass");
+    if (!strcmp(s, "nvnBufferGetAddress") || !strcmp(s, "nvnBufferGetMemoryPool") || !strcmp(s, "nvnBufferGetMemoryOffset") ||
+        !strcmp(s, "nvnBufferGetSize") || !strcmp(s, "nvnBufferMap") || !strcmp(s, "nvnMemoryPoolMap") ||
+        !strcmp(s, "nvnMemoryPoolGetSize") || !strcmp(s, "nvnMemoryPoolGetFlags") || !strcmp(s, "nvnMemoryPoolGetBufferAddress") ||
+        !strcmp(s, "nvnMemoryPoolFlushMappedRange") || !strcmp(s, "nvnMemoryPoolInvalidateMappedRange")) return 1;
+    return 0;
+}
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup
     nvn_init_slots();
     for (unsigned k = 0; k < sizeof g_nops / sizeof *g_nops; k++) {
-        unsigned i = 0;
-        while (i < NVN_NFUNC && strcmp(nvn_names[i], g_nops[k])) i++;
-        if (i == NVN_NFUNC) die("NVN empty implementation %s is not in main's name table", g_nops[k]);
+        int i = nvn_find_idx(g_nops[k]);
+        if (i < 0) die("NVN empty implementation %s is not in main's name table", g_nops[k]);
         if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) die("NVN %s has an implementation and is also listed as an empty implementation", g_nops[k]);
         nvn_slot[i].fn = (void *)nvn_nop;
     }
     unsigned nnop = sizeof g_nops / sizeof *g_nops;
-    // Implemented functions other than command recording (nvnCommandBuffer*, tens of thousands per frame, where the host only appends records) run on the big host stack: submit / present / object creation do Metal work, and a game thread's stack may be too small (see nvn_entry.S nvn_big_entry)
+    // Implemented functions other than command recording (nvnCommandBuffer*, tens of thousands per frame, where the host only appends records) and pure C state/getter leaves run on the big host stack: submit / present / object creation do Metal work, and a game thread's stack may be too small (see nvn_entry.S nvn_big_entry)
     unsigned nbig = 0;
     for (unsigned i = 0; i < NVN_NFUNC; i++)
-        if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && nvn_slot[i].fn != (void *)nvn_nop && strncmp(nvn_names[i], "nvnCommandBuffer", 16)) {
+        if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && nvn_slot[i].fn != (void *)nvn_nop && !nvn_is_small_stack_safe(nvn_names[i])) {
             nvn_big_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_big_entry; nbig++;
         }
     // DM_NVN_PROF=1: implemented functions (except unimplemented stubs and present: present includes the display-link wait and is counted separately) get a timing wrapper, used to break down the time spent in the "translation layer recording phase"
@@ -2907,10 +2935,30 @@ static rt_thr *rt_register(const char *name, int acq) {   // on the thread itsel
     int i = atomic_fetch_add(&g_rtt_n, 1); if (i >= RT_THREADS) { atomic_fetch_sub(&g_rtt_n, 1); return NULL; }
     rt_thr *t = &g_rtt[i]; rt_init(t, name, acq, rt_self_tid()); return t;
 }
-static int rt_allowed(const rt_thr *t) { return rt_on() && (t->acq || rt_frame_on()); }
+static int nvn_host_p_cores(void) {
+    static int p = -1;
+    if (p < 0) {
+        int v = 0; size_t sz = sizeof v;
+        if (sysctlbyname("hw.perflevel0.logicalcpu", &v, &sz, NULL, 0) != 0 || v <= 0) {
+            sz = sizeof v;
+            if (sysctlbyname("hw.logicalcpu", &v, &sz, NULL, 0) != 0 || v <= 0) v = 4;
+        }
+        p = v;
+    }
+    return p;
+}
+static int rt_allowed(const rt_thr *t) {
+    if (!rt_on()) return 0;
+    if (t->acq) return 1;
+    if (!rt_frame_on()) return 0;
+    // On <=2 P-core CPUs (e.g. A18 Pro 2P+4E), keep at most 2 NVN RT threads (acquire + queue replay); leave encode thread at QOS_CLASS_USER_INTERACTIVE unless DM_RT_FRAME is explicitly set.
+    if (nvn_host_p_cores() <= 2 && !getenv("DM_RT_FRAME") && t->name && !strcmp(t->name, "encode thread")) return 0;
+    return 1;
+}
 static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    double cap = period_ns * 0.9 / 1e6; if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
+    double cap = (nvn_host_p_cores() <= 2 && !t->acq ? period_ns * 0.45 : period_ns * 0.9) / 1e6;
+    if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
     thread_time_constraint_policy_data_t p = {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
@@ -4979,9 +5027,9 @@ NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en
 NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { (void)c; if ((m & 0xffff) != 0xffff) ONCE_LOG("SetSampleMask %#x: ignored by the host for now", m); }
 NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; if (en & 0xff) ONCE_LOG("SetConservativeRasterEnable on: ignored by the host for now"); }
 NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
-// A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)
-NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { (void)c; (void)i; }
-NVN(nvnCommandBufferDiscardDepthStencil, void, NVNcommandBuffer *c) { (void)c; }
+// A bound target's contents may be discarded: record the discard so replay can skip unnecessary loads/stores on TBDR (The Great Ace Attorney Chronicles discards colour target 0)
+NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { REC(c, OP_DISCARD_COLOR, p_discard_color)->index = i; }
+NVN(nvnCommandBufferDiscardDepthStencil, void, NVNcommandBuffer *c) { rec(c, OP_DISCARD_DS, 0); }
 NVN(nvnCommandBufferSetTiledCacheTileSize, void, NVNcommandBuffer *c, int w, int h) { (void)c; (void)w; (void)h; }
 NVN_NOPROTO(nvnCommandBufferSetColorReductionEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; (void)en; }   // color compression hints
 NVN_NOPROTO(nvnCommandBufferSetColorReductionThresholds, void, NVNcommandBuffer *c, int cls, const int *t) { (void)c; (void)cls; (void)t; }

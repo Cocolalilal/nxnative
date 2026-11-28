@@ -11,6 +11,9 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <sched.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -104,17 +107,24 @@ typedef struct {
 } cached_span_t;
 
 // Keep a power-of-two capacity so the insertion counter can wrap naturally.
-enum { SPAN_CACHE_SIZE = 8, SPAN_CACHE_MASK = SPAN_CACHE_SIZE - 1 };
+enum { SPAN_CACHE_SIZE = 32, SPAN_CACHE_MASK = SPAN_CACHE_SIZE - 1 };
 
 // Find the first registered range containing [start, start + length).
 // Cache descriptors, never page generations or dirty/clean results.
 static range_t *find_span(uintptr_t start, size_t length) {
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
+    static _Thread_local unsigned last_hit_slot;
     uintptr_t end = start + length;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
     if (!(epoch & 1)) {
+        const cached_span_t *mru = &recent_spans[last_hit_slot & SPAN_CACHE_MASK];
+        if (mru->range && mru->epoch == epoch && start >= mru->base && end <= mru->end &&
+            start < mru->start_upper_bound && end > mru->end_lower_bound &&
+            atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+            return mru->range;
+        }
         // Search newest entries first; recent sparse-texture runs often share a pool.
         for (unsigned offset = 0; offset < SPAN_CACHE_SIZE; offset++) {
             unsigned slot = (next_cache_slot - 1 - offset) & SPAN_CACHE_MASK;
@@ -131,6 +141,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
                 continue;
             }
             if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+                last_hit_slot = slot;
                 return entry->range;
             }
         }
@@ -163,7 +174,8 @@ static range_t *find_span(uintptr_t start, size_t length) {
 
         // Only cache a selection made against one unchanged, stable registry.
         if (!(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
-            recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
+            unsigned cslot = next_cache_slot & SPAN_CACHE_MASK;
+            recent_spans[cslot] = (cached_span_t){
                 .range = range,
                 .base = base,
                 .end = limit,
@@ -171,6 +183,7 @@ static range_t *find_span(uintptr_t start, size_t length) {
                 .end_lower_bound = end_lower_bound,
                 .epoch = epoch,
             };
+            last_hit_slot = cslot;
             next_cache_slot++;
         }
         return range;
@@ -251,7 +264,9 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
         if (took) { if (!open) { run = i; open = 1; } continue; }
         if (open) {
             mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ | PROT_WRITE);
-            for (uintptr_t k = run; k < i; k++) { stamp_page(r, k); sparse_note(r, k); atomic_store(&r->state[k], PG_NONE); }
+            uint64_t stamp = atomic_fetch_add(&g_now, 1) + 1;
+            for (uintptr_t k = run; k < i; k++) { atomic_store(&r->gen[k], stamp); sparse_note(r, k); atomic_store(&r->state[k], PG_NONE); }
+            atomic_fetch_add(&g_now, 1);
             if (count) atomic_fetch_add(count, i - run);
             open = 0;
         }
@@ -350,14 +365,23 @@ void nvn_dirty_remove_range(const void *mem) {
 typedef struct { range_t *r; uintptr_t p; uint64_t h; } open_pg;
 static open_pg *g_open; static size_t g_nopen, g_copen;   // the pages nvn_dirty_open opened, by range and then page; g_slot_mu held
 static _Atomic uint64_t g_opened, g_open_changed;
-static uint64_t page_hash(const void *page) {   // xxHash64's rounds over a page's four lanes: a change to any word changes it, and changes to several cancel only by chance (2^-64)
+static uint64_t page_hash(const void *page) {   // 4-lane hardware CRC32C on ARM64 (or xxHash64 rounds): a change to any word changes it
     const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, *w = page;
+#if defined(__ARM_FEATURE_CRC32)
+    uint32_t a = 0x9E3779B1u, b = 0x85EBCA87u, c = 0xC2B2AE3Du, d = 0x27D4EB4Fu;
+    for (size_t i = 0, n = g_pg / 8; i < n; i += 4) {
+        a = __crc32cd(a, w[i]);     b = __crc32cd(b, w[i + 1]);
+        c = __crc32cd(c, w[i + 2]); d = __crc32cd(d, w[i + 3]);
+    }
+    uint64_t h = (((uint64_t)a << 32) | b) * P1 + (((uint64_t)c << 32) | d) * P2;
+#else
     uint64_t a = P1 + P2, b = P2, c = 0, d = -P1;
     for (size_t i = 0, n = g_pg / 8; i < n; i += 4) {
         a = __builtin_rotateleft64(a + w[i] * P2, 31) * P1; b = __builtin_rotateleft64(b + w[i + 1] * P2, 31) * P1;
         c = __builtin_rotateleft64(c + w[i + 2] * P2, 31) * P1; d = __builtin_rotateleft64(d + w[i + 3] * P2, 31) * P1;
     }
     uint64_t h = __builtin_rotateleft64(a, 1) + __builtin_rotateleft64(b, 7) + __builtin_rotateleft64(c, 12) + __builtin_rotateleft64(d, 18);
+#endif
     h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P1; return h ^ (h >> 32);
 }
 static void open_add(range_t *r, uintptr_t p, uint64_t h) {
@@ -419,17 +443,18 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 // Set read-only: mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
-void nvn_dirty_protect(const void *addr, size_t len) {
+static void protect_range_impl(const void *addr, size_t len, int mark_sparse) {
     // Keep this descriptor live through the last mprotect. Retirement restores
     // RW under this same mutex; it must not finish between lookup and PG_BUSY.
     pthread_mutex_lock(&g_slot_mu);
     range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
     if (!r) { pthread_mutex_unlock(&g_slot_mu); return; }
     uintptr_t a = (uintptr_t)addr, p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-    // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
-    // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
-    // A BUSY page is waited out (the run so far is protected first, so none of ours is BUSY meanwhile) and looked at again: an unprotect in progress leaves the page writable
-    // with a generation the caller's stamp may cover, so skipped, its later writes never faulted and the texture stayed stale (MacNativeGames a166602)
+    _Atomic uint8_t *sp = NULL;
+    if (mark_sparse) {
+        sp = atomic_load(&r->sparse);
+        if (!sp) { sp = calloc(r->cap, 1); atomic_store(&r->sparse, sp); }
+    }
     uintptr_t run = 0; int open = 0;
     for (uintptr_t i = p; i <= q + 1; i++) {
         uint8_t st = PG_NONE;
@@ -438,21 +463,13 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         if (!took && open) { mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
         if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
     }
+    if (sp) for (uintptr_t i = p; i <= q; i++) atomic_store(&sp[i], 1);
     pthread_mutex_unlock(&g_slot_mu);
 }
+void nvn_dirty_protect(const void *addr, size_t len) { protect_range_impl(addr, len, 0); }
 // As nvn_dirty_protect, for the pages behind a placement sparse tile: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
-void nvn_dirty_protect_sparse(const void *addr, size_t len) {
-    nvn_dirty_protect(addr, len);
-    pthread_mutex_lock(&g_slot_mu);
-    range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
-    if (r) {
-        _Atomic uint8_t *sp = atomic_load(&r->sparse);
-        if (!sp) { sp = calloc(r->cap, 1); atomic_store(&r->sparse, sp); }
-        if (sp) for (uintptr_t i = ((uintptr_t)addr - rb(r)) >> g_shift, q = ((uintptr_t)addr + len - 1 - rb(r)) >> g_shift; i <= q; i++) atomic_store(&sp[i], 1);
-    }
-    pthread_mutex_unlock(&g_slot_mu);
-}
+void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_range_impl(addr, len, 1); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 // A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
