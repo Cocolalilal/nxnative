@@ -2018,6 +2018,22 @@ int main(void) {
         CHECK(h_hid_NmouseEnable(merged, 0x101) && h_hid_NmousePos(merged, 10, 10), "the merged handle takes the pointer settings (a bool argument's high bits ignored)");
         CHECK(!h_hid_NmouseEnable(5, 1) && !h_hid_NmousePos(5, 0, 0), "an unknown handle does not");
         CHECK(!h_hid_NmouseState(NULL, merged) && !h_hid_NmouseNpad(&npad, merged) && npad == 9, "no state and no controller behind the merged handle");
+        // Host desktop mouse (dm_mouse_set): exposes standard handle, merged Nmouse state, and classic MouseState history
+        dm_mouse_set(0.5f, 0.25f, 12, -4, 0, 3, DM_MOUSE_BTN_LEFT | DM_MOUSE_BTN_RIGHT, 1);
+        CHECK(h_hid_NmouseStd(&std) && std == NMOUSE_STD_HANDLE, "connected host mouse returns standard Nmouse handle");
+        uint32_t types = 0; h_hid_NmouseTypes(&types, std);
+        CHECK(types == (1u << 2), "standard mouse type bit reported");
+        NmouseState nms = {0};
+        CHECK(h_hid_NmouseState(&nms, std) && nms.dx == 12 && nms.dy == -4 && nms.wheel_y == 3 && nms.buttons == 3u && nms.attributes == 3u, "GetNmouseState reports host desktop mouse");
+        int nmc = 0; NmouseState nmhist[4] = {{0}};
+        h_hid_NmouseStates(&nmc, nmhist, 4, merged);
+        CHECK(nmc >= 1 && nmhist[0].dx == 12 && nmhist[0].wheel_y == 3, "GetNmouseStates serves merged history from host mouse");
+        HostMouseState ms = {0}; h_hid_MouseState(&ms);
+        CHECK(ms.dx == 12 && ms.dy == -4 && ms.buttons == 3u && ms.attributes == 3u, "GetMouseState reports connected host mouse");
+        HostMouseState mhist[4] = {{0}};
+        CHECK(h_hid_MouseStates(mhist, 4) >= 1 && mhist[0].wheel_y == 3, "GetMouseStates returns host mouse history");
+        dm_mouse_clear();
+        CHECK(!h_hid_NmouseStd(&std), "clearing host mouse disconnects standard handle");
     }
     {   // DM_PAD_PRESS_TO_JOIN=1: the lowest free slot at the first press, not the slot a controller of that name held before
         pad_slots q = {0}; static char x, y, z;   // distinct addresses

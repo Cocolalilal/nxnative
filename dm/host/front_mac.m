@@ -17,6 +17,7 @@
 #include "front_role.h"
 #include "front_mac_present.h"
 #include "dm_input.h"
+#include "kbd_mouse_mac.h"
 #include "front.h"
 #include "hle.h"
 #include "pad_slots.h"
@@ -42,10 +43,22 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include <sys/stat.h>
 
 static CAMetalLayer *g_layer;
-static uint64_t g_btn;
-static int g_w, g_a, g_s, g_d;
-static int g_rl, g_ru, g_rr, g_rd;   // arrow keys pressed with Shift held: the right stick (each goes back up as it went down, whatever Shift does meanwhile)
+static km_state g_km;
+static char g_km_path[1024];
+static NSTimer *g_km_timer;
+static double g_km_last_tick;
+static int g_km_gyro_was;
 static int g_input_on = 1;   // main thread: the game window is key, so its keyboard, mouse and controllers reach the game (input_release / input_resume)
+static int g_mouse_down;     // touchscreen LMB drag state
+static uint32_t g_native_mouse_btn;   // native Switch mouse button bitmask (DM_MOUSE_BTN_*)
+static float g_native_mouse_x = 0.5f, g_native_mouse_y = 0.5f;
+static void km_save(void);
+static void km_set_mouse_locked(int locked);
+static void km_set_preset(int preset, int save);
+static void km_set_mouse_mode(int mode, int save);
+static void km_toggle_layer(void);
+static void km_toggle_mouse_look(void);
+static void km_toast_show(NSString *text);
 
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 static _Atomic int g_screen_fps;   // the window's screen's maximumFramesPerSecond, kept up to date when the window moves to another screen
@@ -381,19 +394,128 @@ static void cursor_hide_for_input(void) {
     if (NSPointInRect([v convertPoint:g_win.mouseLocationOutsideOfEventStream fromView:nil], v.bounds)) [NSCursor setHiddenUntilMouseMoves:YES];
 }
 static void push(void) {
-    int32_t lx = (g_d - g_a) * 32767, ly = (g_w - g_s) * 32767;
-    int32_t rx = (g_rr - g_rl) * 32767, ry = (g_ru - g_rd) * 32767;
-    dm_input_set(g_btn, lx, ly, rx, ry);
-}
-static int key_bit(unsigned short code) {
-    switch (code) {
-        case 38: return 0;  case 40: return 1;  case 32: return 2;  case 34: return 3;    // J K U I → A B X Y
-        case 3: return 4;   case 5: return 5;                                            // F G → press stick
-        case 12: return 6;  case 14: return 7;  case 6: return 8;   case 8: return 9;    // Q E Z C → L R ZL ZR
-        case 36: return 10; case 48: return 11;                                          // Return Tab → + −
-        case 123: return 12; case 126: return 13; case 124: return 14; case 125: return 15; // ← ↑ → ↓
+    uint64_t btn = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    km_eval(&g_km, CACurrentMediaTime(), &btn, &lx, &ly, &rx, &ry);
+    dm_input_set(btn, lx, ly, rx, ry);
+    float acc[3], rot[3];
+    if (km_eval_gyro(&g_km, acc, rot)) {
+        dm_motion_set(0, acc, rot);
+        g_km_gyro_was = 1;
+    } else if (g_km_gyro_was) {
+        dm_motion_clear(0);
+        g_km_gyro_was = 0;
     }
-    return -1;
+}
+static void km_timer_sync(void) {
+    double now = CACurrentMediaTime();
+    int need = g_km.mouse_locked || now < g_km.wheel_until[0] || now < g_km.wheel_until[1];
+    if (need && !g_km_timer) {
+        g_km_last_tick = now;
+        g_km_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0 repeats:YES block:^(NSTimer *t) {
+            (void)t;
+            double cur = CACurrentMediaTime();
+            double dt = cur - g_km_last_tick;
+            g_km_last_tick = cur;
+            int moved = km_mouse_tick(&g_km, dt);
+            int wexp = (g_km.wheel_until[0] > 0 && cur >= g_km.wheel_until[0]) ||
+                       (g_km.wheel_until[1] > 0 && cur >= g_km.wheel_until[1]);
+            if (wexp) {
+                if (cur >= g_km.wheel_until[0]) g_km.wheel_until[0] = 0;
+                if (cur >= g_km.wheel_until[1]) g_km.wheel_until[1] = 0;
+            }
+            if (moved || wexp) push();
+            if (!g_km.mouse_locked && g_km.wheel_until[0] == 0 && g_km.wheel_until[1] == 0 && !moved) {
+                [g_km_timer invalidate]; g_km_timer = nil;
+            }
+        }];
+    } else if (!need && g_km_timer && g_km.ml_vx == 0 && g_km.ml_vy == 0 && g_km.ml_gyro_x == 0 && g_km.ml_gyro_y == 0) {
+        [g_km_timer invalidate]; g_km_timer = nil;
+    }
+}
+static void km_atexit_unlock(void) {
+    if (g_km.mouse_locked) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        g_km.mouse_locked = 0;
+    }
+}
+static void km_save(void) {
+    if (!g_km_path[0]) return;
+    NSString *dir = [@(g_km_path) stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    km_config_save(&g_km.cfg, g_km_path);
+}
+static void km_set_mouse_locked(int locked) {
+    int want = locked && g_input_on && g_win && g_win.isKeyWindow &&
+               g_km.cfg.mouse_mode == KM_MOUSE_LOOK && g_km.layer == KM_LAYER_PLAY;
+    if (want == g_km.mouse_locked) return;
+    g_km.mouse_locked = want;
+    if (want) {
+        CGAssociateMouseAndMouseCursorPosition(false);
+        [NSCursor hide];
+        km_timer_sync();
+    } else {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+        g_km.ml_vx = g_km.ml_vy = 0;
+        g_km.ml_gyro_x = g_km.ml_gyro_y = 0;
+        push();
+        km_timer_sync();
+    }
+}
+static void km_set_preset(int preset, int save) {
+    km_release_all(&g_km);
+    km_apply_preset(&g_km.cfg, preset);
+    g_km.layer = KM_LAYER_PLAY;
+    km_set_mouse_locked(0);
+    if (g_km.cfg.mouse_mode != KM_MOUSE_NATIVE) dm_mouse_clear();
+    if (save) km_save();
+    push();
+    km_toast_show([NSString stringWithFormat:@"Controls: %s — F1: Menu  |  ⌘⇧K: Customize", km_preset_title(g_km.cfg.preset)]);
+    LOG("front end: controls preset '%s' (mouse: %s)", km_preset_id(g_km.cfg.preset), km_mouse_mode_id(g_km.cfg.mouse_mode));
+}
+static void km_set_mouse_mode(int mode, int save) {
+    if (mode < 0 || mode >= KM_MOUSE_MODE_COUNT) return;
+    g_km.cfg.mouse_mode = mode;
+    if (mode != KM_MOUSE_LOOK) km_set_mouse_locked(0);
+    if (mode != KM_MOUSE_NATIVE) dm_mouse_clear();
+    if (save) km_save();
+    km_toast_show([NSString stringWithFormat:@"Mouse Mode: %s%s", km_mouse_mode_title(mode),
+                   mode == KM_MOUSE_LOOK ? " (Click game to lock, Esc to unlock)" : ""]);
+}
+static void km_toggle_layer(void) {
+    km_release_all(&g_km);
+    g_km.layer = g_km.layer == KM_LAYER_PLAY ? KM_LAYER_MENU : KM_LAYER_PLAY;
+    if (g_km.layer == KM_LAYER_MENU) km_set_mouse_locked(0);
+    push();
+    NSString *lname = g_km.layer == KM_LAYER_MENU ? @"Menu Layer" : (g_km.cfg.preset == KM_PRESET_RACING ? @"Drive Layer" : @"Play Layer");
+    km_toast_show([NSString stringWithFormat:@"Controls: %@ (F1 to switch)", lname]);
+}
+static void km_toggle_mouse_look(void) {
+    if (g_km.cfg.mouse_mode != KM_MOUSE_LOOK) {
+        g_km.cfg.mouse_mode = KM_MOUSE_LOOK;
+        g_km.layer = KM_LAYER_PLAY;
+        km_set_mouse_locked(1);
+        km_save();
+        km_toast_show(@"Mouse-Look ON — Esc to unlock");
+    } else if (g_km.mouse_locked) {
+        km_set_mouse_locked(0);
+        km_toast_show(@"Mouse-Look Unlocked — Click game or ⌥M to resume");
+    } else {
+        g_km.layer = KM_LAYER_PLAY;
+        km_set_mouse_locked(1);
+        km_toast_show(@"Mouse-Look ON — Esc to unlock");
+    }
+}
+static void km_init(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Library/Application Support/nxnative/%s", DM_GAME_ID]];
+    snprintf(g_km_path, sizeof g_km_path, "%s/controls.tsv", dir.UTF8String);
+    int def = km_default_preset_for_game(DM_GAME_ID, DM_GAME_NAME);
+    km_state_init(&g_km, def);
+    int loaded = km_config_load(&g_km.cfg, g_km_path);
+    km_apply_env(&g_km.cfg);
+    atexit(km_atexit_unlock);
+    LOG("front end: controls preset '%s' (%s, mouse: %s)", km_preset_id(g_km.cfg.preset),
+        loaded ? "loaded from controls.tsv" : "auto-selected for game", km_mouse_mode_id(g_km.cfg.mouse_mode));
 }
 // fn held with a letter: the arrow and function keys carry the same modifier flag, so the key must be a letter for this to be a Globe shortcut
 static int fn_shortcut(NSEvent *e) {
@@ -409,15 +531,41 @@ static void on_key(NSEvent *e, int down) {
         if (down && g_cp.phase == CP_OPEN) { if (c == 53 || c == 40) g_cp_cancel = 1; else if (c == 36 || c == 38) g_cp_confirm = 1; cp_poll(); }
         return;
     }
-    switch (c) { case 13: g_w = down; break; case 0: g_a = down; break; case 1: g_s = down; break; case 2: g_d = down; break; }
-    // An arrow key pressed with Shift held is the right stick until it is released; without Shift, the D-pad. The keyboard had no right stick: a 3D game's camera
-    // could be turned only with a controller (Donkey Kong Bananza)
-    int *rs = c == 123 ? &g_rl : c == 126 ? &g_ru : c == 124 ? &g_rr : c == 125 ? &g_rd : NULL;
-    if (rs && (down ? (e.modifierFlags & NSEventModifierFlagShift) != 0 : *rs)) { *rs = down; push(); return; }
-    int b = key_bit(c);
-    uint64_t m = b >= 0 ? 1ull << b : c == 49 ? DM_BTN_SHAKE : 0;   // Space: shaken while held
-    g_btn = down ? (g_btn | m) : (g_btn & ~m);
-    if (down && (m || c == 13 || c == 0 || c == 1 || c == 2)) cursor_hide_for_input();   // a key the game takes (WASD: the left stick)
+    if (down && c == KC_F1) { km_toggle_layer(); return; }
+    if (down && c == KC_ESC && g_km.mouse_locked) {
+        km_set_mouse_locked(0);
+        km_release_all(&g_km);
+        g_km.layer = KM_LAYER_MENU;
+        push();
+        km_toast_show(@"Controls: Menu Layer — Click game to resume Mouse-Look");
+        return;
+    }
+    // Classic Shift+Arrow right-stick compatibility
+    if (g_km.cfg.preset == KM_PRESET_CLASSIC) {
+        int rs_idx = c == KC_LEFT ? 0 : c == KC_UP ? 1 : c == KC_RIGHT ? 2 : c == KC_DOWN ? 3 : -1;
+        if (rs_idx >= 0 && (down ? (e.modifierFlags & NSEventModifierFlagShift) != 0 : g_km.classic_rs[rs_idx] != 0)) {
+            g_km.classic_rs[rs_idx] = down ? 1 : 0;
+            km_set_code(&g_km, c, down);
+            push();
+            return;
+        }
+    }
+    km_set_code(&g_km, c, down);
+    if (down && g_km.cfg.mouse_mode == KM_MOUSE_TOUCH) cursor_hide_for_input();
+    push();
+}
+static void on_flags_changed(NSEvent *e) {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    unsigned short c = e.keyCode;
+    NSEventModifierFlags f = e.modifierFlags;
+    // Device-dependent left/right modifier bits (IOKit/hidsystem/IOLLEvent.h) with generic fallback
+    if (c == KC_LSHIFT)      km_set_code(&g_km, KC_LSHIFT, (f & NSEventModifierFlagShift) && ((f & 0x0002u) || !(f & 0x0004u)));
+    else if (c == KC_RSHIFT) km_set_code(&g_km, KC_RSHIFT, (f & NSEventModifierFlagShift) && ((f & 0x0004u) || !(f & 0x0002u)));
+    else if (c == KC_LCTRL)  km_set_code(&g_km, KC_LCTRL,  (f & NSEventModifierFlagControl) && ((f & 0x0001u) || !(f & 0x2000u)));
+    else if (c == KC_RCTRL)  km_set_code(&g_km, KC_RCTRL,  (f & NSEventModifierFlagControl) && ((f & 0x2000u) || !(f & 0x0001u)));
+    else if (c == KC_LOPT)   km_set_code(&g_km, KC_LOPT,   (f & NSEventModifierFlagOption) && ((f & 0x0020u) || !(f & 0x0040u)));
+    else if (c == KC_ROPT)   km_set_code(&g_km, KC_ROPT,   (f & NSEventModifierFlagOption) && ((f & 0x0040u) || !(f & 0x0020u)));
+    else return;
     push();
 }
 
@@ -611,7 +759,6 @@ static void display_awake(int on) {
 // Focus: a window that is no longer key sees no key-up, mouse-up or controller release, so whatever is held when it loses focus (another app, the text box, minimized) would
 // stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also DM_KEYS / DM_CTL's (hle_hid.c).
 // Out of focus a controller's changes are ignored, so back in focus each controller is read as it is now (a button still held, a stick still deflected)
-static int g_mouse_down;   // the mouse holds the touch (DmGameView)
 // Nothing the controllers pressed stays pressed (focus lost, the Home quit prompt open)
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
@@ -636,13 +783,16 @@ static void pads_reread(void) {
 static void hq_close(void);
 static void input_release(void) {
     hq_close();   // the prompt or the hold indicator, if one is up: the Games app the system opens for Home takes the focus too
+    km_set_mouse_locked(0);
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_input_on = 0;
     dm_motion_pro_active(0); hidpad_motion_clear();
     dm_switch2_active(0); dm_jc1_active(0);
-    g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+    km_release_all(&g_km); push();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    g_native_mouse_btn = 0;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) dm_mouse_set(g_native_mouse_x, g_native_mouse_y, 0, 0, 0, 0, 0, 1);
     pads_release();
 }
 static void input_resume(void) {
@@ -975,7 +1125,8 @@ int front_ctrl_support(int min, int max) {
     if (!g_layer) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
-        g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();   // nothing the game held stays pressed while the prompt has the input
+        km_set_mouse_locked(0);
+        km_release_all(&g_km); push();   // nothing the game held stays pressed while the prompt has the input
         if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
         pads_release();
         int a, b; cp_buttons(&a, &b);
@@ -1011,27 +1162,145 @@ static void pads_start(void) {
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
-@interface DmGameView : NSView @end
-@implementation DmGameView
-- (void)toggleStickMotion:(NSMenuItem *)sender {
-    int enabled = !dm_stick_motion_enabled();
-    dm_stick_motion_set(enabled);
-    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+static int km_lmb_is_bound(void) {
+    int l = g_km.layer;
+    for (int a = 0; a < KM_ACT_COUNT; a++)
+        if (g_km.cfg.bind[l][a][0] == KM_MB_LEFT || g_km.cfg.bind[l][a][1] == KM_MB_LEFT) return 1;
+    return 0;
 }
-- (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
-- (void)mouseDragged:(NSEvent *)e {
-    if (!g_input_on) return;
+@interface DmGameView : NSView {
+    NSTrackingArea *_track;
+}
+@end
+@implementation DmGameView
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_track) [self removeTrackingArea:_track];
+    _track = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                          options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                            owner:self userInfo:nil];
+    [self addTrackingArea:_track];
+}
+- (void)pictureNorm:(NSEvent *)e outX:(float *)ox outY:(float *)oy {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
-    if (w <= 0 || h <= 0) return;
-    static int fill = -1; if (fill < 0) { const char *e = getenv("DM_PICTURE_FIT"); fill = e && !strcmp(e, "fill"); }
-    double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT); with Fill it covers the view, edges cropped
+    if (w <= 0 || h <= 0) { *ox = 0.5f; *oy = 0.5f; return; }
+    static int fill = -1; if (fill < 0) { const char *ev = getenv("DM_PICTURE_FIT"); fill = ev && !strcmp(ev, "fill"); }
+    double a = g_picture_aspect;
     if ((w / h > a) == !fill) w = h * a; else h = w / a;
     double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
-    dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+    *ox = (float)fmin(fmax((p.x - x0) / w, 0.0), 0.999);
+    *oy = (float)fmin(fmax(1.0 - (p.y - y0) / h, 0.0), 0.999);
+}
+- (void)sendTouch:(NSEvent *)e {
+    float x, y; [self pictureNorm:e outX:&x outY:&y];
+    dm_touch t = {0, x, y};
     dm_touch_set(&t, 1); g_mouse_down = 1;
 }
-- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
+- (void)sendNativeMouse:(NSEvent *)e wheelX:(int32_t)wx wheelY:(int32_t)wy {
+    float x, y; [self pictureNorm:e outX:&x outY:&y];
+    g_native_mouse_x = x; g_native_mouse_y = y;
+    dm_mouse_set(x, y, (int32_t)lrint(e.deltaX), (int32_t)lrint(e.deltaY), wx, wy, g_native_mouse_btn, 1);
+}
+- (void)handleMouseDelta:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+        return;
+    }
+    if (g_km.cfg.mouse_mode == KM_MOUSE_LOOK && g_km.mouse_locked && g_km.layer == KM_LAYER_PLAY) {
+        km_mouse_delta(&g_km, e.deltaX, e.deltaY);
+        km_timer_sync();
+        push();
+    }
+}
+- (void)mouseMoved:(NSEvent *)e { [self handleMouseDelta:e]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_LOOK && !g_km.mouse_locked) {
+        g_km.layer = KM_LAYER_PLAY;
+        km_set_mouse_locked(1);
+        km_toast_show(@"Mouse-Look ON — Esc for Menu");
+        return;
+    }
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        g_native_mouse_btn |= DM_MOUSE_BTN_LEFT;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    if (g_km.cfg.mouse_mode == KM_MOUSE_TOUCH && !km_lmb_is_bound()) {
+        [self sendTouch:e];
+        return;
+    }
+    km_set_code(&g_km, KM_MB_LEFT, 1);
+    push();
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    if (g_mouse_down) { [self sendTouch:e]; return; }
+    [self handleMouseDelta:e];
+}
+- (void)mouseUp:(NSEvent *)e {
+    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        g_native_mouse_btn &= ~DM_MOUSE_BTN_LEFT;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    km_set_code(&g_km, KM_MB_LEFT, 0);
+    push();
+}
+- (void)rightMouseDown:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        g_native_mouse_btn |= DM_MOUSE_BTN_RIGHT;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    km_set_code(&g_km, KM_MB_RIGHT, 1);
+    push();
+}
+- (void)rightMouseDragged:(NSEvent *)e { [self handleMouseDelta:e]; }
+- (void)rightMouseUp:(NSEvent *)e {
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        g_native_mouse_btn &= ~DM_MOUSE_BTN_RIGHT;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    km_set_code(&g_km, KM_MB_RIGHT, 0);
+    push();
+}
+- (void)otherMouseDown:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    NSInteger b = e.buttonNumber;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        if (b == 2) g_native_mouse_btn |= DM_MOUSE_BTN_MID;
+        else if (b == 3) g_native_mouse_btn |= DM_MOUSE_BTN_BACK;
+        else if (b == 4) g_native_mouse_btn |= DM_MOUSE_BTN_FORWARD;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    uint16_t code = b == 2 ? KM_MB_MID : b == 3 ? KM_MB_4 : b == 4 ? KM_MB_5 : KM_NONE;
+    if (code != KM_NONE) { km_set_code(&g_km, code, 1); push(); }
+}
+- (void)otherMouseDragged:(NSEvent *)e { [self handleMouseDelta:e]; }
+- (void)otherMouseUp:(NSEvent *)e {
+    NSInteger b = e.buttonNumber;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        if (b == 2) g_native_mouse_btn &= ~DM_MOUSE_BTN_MID;
+        else if (b == 3) g_native_mouse_btn &= ~DM_MOUSE_BTN_BACK;
+        else if (b == 4) g_native_mouse_btn &= ~DM_MOUSE_BTN_FORWARD;
+        [self sendNativeMouse:e wheelX:0 wheelY:0];
+    }
+    uint16_t code = b == 2 ? KM_MB_MID : b == 3 ? KM_MB_4 : b == 4 ? KM_MB_5 : KM_NONE;
+    if (code != KM_NONE) { km_set_code(&g_km, code, 0); push(); }
+}
+- (void)scrollWheel:(NSEvent *)e {
+    if (!g_input_on || cp_blocks_input(g_cp.phase)) return;
+    if (g_km.cfg.mouse_mode == KM_MOUSE_NATIVE) {
+        [self sendNativeMouse:e wheelX:(int32_t)lrint(e.scrollingDeltaX) wheelY:(int32_t)lrint(e.scrollingDeltaY)];
+    }
+    if (fabs(e.scrollingDeltaY) > 0.1) {
+        km_pulse_wheel(&g_km, e.scrollingDeltaY > 0, CACurrentMediaTime());
+        km_timer_sync();
+        push();
+    }
+}
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {
@@ -1043,6 +1312,8 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 - (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self fitDrawable]; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self fitDrawable]; }
 @end
+
+#include "controls_panel_mac.h"
 
 // AppKit reports a refused fullscreen request only to the window delegate (there is no notification for it)
 static void (^g_fs_failed)(void);
@@ -1991,13 +2262,16 @@ void front_run(void (*guest)(void)) {
             [[wm addItemWithTitle:@"HDR" action:nil keyEquivalent:@""] setSubmenu:hm];
             g_hdr_menu = hm;
         }
+        km_init();
+        g_controls_menu = [DmControlsMenuDelegate new];
         NSMenu *controls = [[NSMenu alloc] initWithTitle:@"Controls"];
-        NSMenuItem *stickMotion = [controls addItemWithTitle:@"Right Stick Motion" action:@selector(toggleStickMotion:) keyEquivalent:@"g"];
-        stickMotion.target = v;
-        stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-        stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        controls.delegate = g_controls_menu;
+        [g_controls_menu menuNeedsUpdate:controls];
         [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         NSApp.mainMenu = bar;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            km_toast_show([NSString stringWithFormat:@"Controls: %s — F1: Menu  |  ⌘⇧K: Customize", km_preset_title(g_km.cfg.preset)]);
+        });
         if (want_fs) {
             g_fs_asked = CACurrentMediaTime(); g_fs_starting = 1;   // front_screen_settling: the display link waits for fullscreen
             // A game opened from a fullscreen app starts while macOS leaves that Space. Wait for activation and for the window to reach the active Space before asking for fullscreen
@@ -2032,9 +2306,11 @@ void front_run(void (*guest)(void)) {
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();
         pads_start();
-        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
+            if (e.type == NSEventTypeFlagsChanged) { on_flags_changed(e); return e; }
             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
+            if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagOption) && e.keyCode == KC_M) return e;   // ⌥M goes to Controls -> Mouse-Look Camera
             if (e.type == NSEventTypeKeyDown && fn_shortcut(e)) return e;   // fn (Globe) + a letter is the system's (fn+F full screen, GitHub issue #873), not the game's F
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
             return nil;   // Swallow it to avoid the system beep
@@ -2125,7 +2401,8 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     dispatch_sync(dispatch_get_main_queue(), ^{
         // The box takes the keyboard and the mouse, so the game window never sees the key-up of the button or the touch-up of the click that opened it: nothing may stay pressed
         // while it is up, or the game reads the stuck button / touch the moment the box closes (Stardew Valley's character creation re-opened the keyboard endlessly)
-        g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+        km_set_mouse_locked(0);
+        km_release_all(&g_km); push();
         dm_touch_set(NULL, 0);
         int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
         NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];

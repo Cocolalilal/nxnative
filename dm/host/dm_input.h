@@ -53,6 +53,13 @@ void dm_motion_clear_joy(int pad, int side);
 enum { DM_JOYMOUSE_CONNECTED = 1u << 0, DM_JOYMOUSE_ON_SURFACE = 1u << 1 };
 void dm_joy_mouse(int pad, int side, int32_t dx, int32_t dy, uint32_t state);
 int dm_joy_mouse_wanted(void);   // 1 once the game has set up the mouse sensors or pointer (InitializeJcms / InitializeNmouse): a front end turns a Joy-Con's sensor on only then. Any thread
+// Host desktop mouse (Mac front_mac.m -> nn::hid::GetMouseState / GetNmouseState): normalized [0,1] picture coordinates, relative deltas, scroll wheel, and nn::hid::MouseButton bits (0 Left, 1 Right, 2 Middle, 3 Forward, 4 Back).
+enum {
+    DM_MOUSE_BTN_LEFT = 1u << 0, DM_MOUSE_BTN_RIGHT = 1u << 1, DM_MOUSE_BTN_MID = 1u << 2,
+    DM_MOUSE_BTN_FORWARD = 1u << 3, DM_MOUSE_BTN_BACK = 1u << 4,
+};
+void dm_mouse_set(float norm_x, float norm_y, int32_t dx, int32_t dy, int32_t wheel_x, int32_t wheel_y, uint32_t buttons, int connected);
+void dm_mouse_clear(void);
 uint32_t dm_player_npad(int player);  // the npad id the game reads player p + 1 on: Handheld (0x20) or No1 (0) for player 1, No n (id n - 1) for player n
 // A library applet in front of the game (the offline web page, hle_web.c / web_apple.m): while held, the game reads no buttons and centred sticks on every npad, as an application
 // out of focus does, and presses made meanwhile are dropped when the hold ends. dm_input_peek reads what the applet sees: every path ORed (any controller drives it), each stick

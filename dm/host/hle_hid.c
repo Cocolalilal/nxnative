@@ -1301,11 +1301,69 @@ HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-ax
 // Merged mouse pointer (Nmouse, Switch 2 SDKs; Pokemon Pokopia, main+0x11251dc). The SDK opens the hid service itself in InitializeNmouse, which the host does not serve (abort 0xe15). No device
 // reports here: GetNmouseHandles finds none and the merged handle, which exists without a device on the console, has no states. The game skips its mouse code on those answers (main+0x112638c, +0x11262b4)
 static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm_joy_mouse_wanted, with InitializeJcms below)
+#define NMOUSE_STD_HANDLE 0x5354444d4f555345ull   // host desktop mouse handle for GetStandardMouseNmouseHandle
+typedef struct { int64_t sampling; int32_t x, y, dx, dy, wheel_x, wheel_y; uint32_t buttons, attributes; } HostMouseState;
+_Static_assert(sizeof(HostMouseState) == 0x28, "HostMouseState");
+#define HOST_MOUSE_RING 16
+static pthread_mutex_t g_mouse_mu = PTHREAD_MUTEX_INITIALIZER;
+static HostMouseState g_host_mouse[HOST_MOUSE_RING];
+static int64_t g_host_mouse_n;
+static int g_host_mouse_conn;
+static int g_nmouse_range[2];
+void dm_mouse_set(float norm_x, float norm_y, int32_t dx, int32_t dy, int32_t wheel_x, int32_t wheel_y, uint32_t buttons, int connected) {
+    pthread_mutex_lock(&g_mouse_mu);
+    g_host_mouse_conn = connected != 0;
+    int w = g_nmouse_range[0] > 0 ? g_nmouse_range[0] : 1920;
+    int h = g_nmouse_range[1] > 0 ? g_nmouse_range[1] : 1080;
+    float cx = fminf(1.f, fmaxf(0.f, norm_x));
+    float cy = fminf(1.f, fmaxf(0.f, norm_y));
+    int64_t n = ++g_host_mouse_n;
+    g_host_mouse[(n - 1) % HOST_MOUSE_RING] = (HostMouseState){
+        .sampling = n,
+        .x = (int32_t)lrintf(cx * (float)(w - 1)),
+        .y = (int32_t)lrintf(cy * (float)(h - 1)),
+        .dx = dx, .dy = dy,
+        .wheel_x = wheel_x, .wheel_y = wheel_y,
+        .buttons = buttons,
+        .attributes = connected ? 3u : 0u,
+    };
+    pthread_mutex_unlock(&g_mouse_mu);
+}
+void dm_mouse_clear(void) {
+    pthread_mutex_lock(&g_mouse_mu);
+    g_host_mouse_conn = 0;
+    pthread_mutex_unlock(&g_mouse_mu);
+}
 HLE_FORCE("_ZN2nn3hid14FinalizeNmouseEv", "merged mouse: nothing to release", void, h_hid_NmouseFini, void) { atomic_fetch_and(&g_jcms_wanted, ~2u); }
-HLE_FORCE("_ZN2nn3hid26SetMergedNmouseSourceTypesENS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEE", "merged mouse sources: no device", void, h_hid_NmouseSources, uint32_t types) { (void)types; }
-HLE_FORCE("_ZN2nn3hid21GetMergedNmouseHandleEPNS0_12NmouseHandleE", "merged mouse handle: 0, with no states", int, h_hid_NmouseMerged, uint64_t *out) { *out = 0; return 1; }
-HLE_FORCE("_ZN2nn3hid16GetNmouseTypeSetEPNS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEENS0_12NmouseHandleE", "mouse types: none", int, h_hid_NmouseTypes, uint32_t *out, uint64_t h) { (void)h; *out = 0; return 1; }
-HLE_FORCE("_ZN2nn3hid15GetNmouseStatesEPiPNS0_11NmouseStateEiNS0_12NmouseHandleE", "mouse states: none", int, h_hid_NmouseStates, int *count, void *out, int n, uint64_t h) { (void)out; (void)n; (void)h; *count = 0; return 1; }
+HLE_FORCE("_ZN2nn3hid26SetMergedNmouseSourceTypesENS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEE", "merged mouse sources: recorded", void, h_hid_NmouseSources, uint32_t types) { (void)types; }
+HLE_FORCE("_ZN2nn3hid21GetMergedNmouseHandleEPNS0_12NmouseHandleE", "merged mouse handle: 0", int, h_hid_NmouseMerged, uint64_t *out) { *out = 0; return 1; }
+HLE_FORCE("_ZN2nn3hid16GetNmouseTypeSetEPNS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEENS0_12NmouseHandleE", "mouse types: StandardMouse when host mouse connected, else none", int, h_hid_NmouseTypes, uint32_t *out, uint64_t h) {
+    pthread_mutex_lock(&g_mouse_mu);
+    int conn = g_host_mouse_conn;
+    pthread_mutex_unlock(&g_mouse_mu);
+    *out = (conn && (h == 0 || h == NMOUSE_STD_HANDLE)) ? (1u << 2) : 0u;
+    return 1;
+}
+HLE_FORCE("_ZN2nn3hid15GetNmouseStatesEPiPNS0_11NmouseStateEiNS0_12NmouseHandleE", "mouse states: host desktop mouse history when connected, else none", int, h_hid_NmouseStates, int *count, void *out, int n, uint64_t h) {
+    if (!count) return 1;
+    *count = 0;
+    if (!out || n <= 0 || (h != 0 && h != NMOUSE_STD_HANDLE)) return 1;
+    pthread_mutex_lock(&g_mouse_mu);
+    int conn = g_host_mouse_conn;
+    int64_t have = g_host_mouse_n;
+    int k = 0;
+    if (conn && have > 0) {
+        uint8_t *dst = out;
+        for (; k < n && k < HOST_MOUSE_RING && have - k > 0; k++) {
+            int64_t z = 0;
+            memcpy(dst + 48 * k, &z, 8);
+            memcpy(dst + 48 * k + 8, &g_host_mouse[(have - 1 - k) % HOST_MOUSE_RING], sizeof(HostMouseState));
+        }
+    }
+    pthread_mutex_unlock(&g_mouse_mu);
+    *count = k;
+    return 1;
+}
 
 // Joy-Con 2 mouse sensor (JCMS, Switch 2 SDKs; Donkey Kong Bananza). The SDK opens the hid service itself in InitializeJcms, which the host does not serve. A handle is the npad id in
 // byte 0 and the JcmsType in byte 1 (sdk hid::utility::MakeJcmsHandle); a JcmsState is 32 bytes, and GetJcmsStates returns 0 while its ring holds no samples, as here: no controller
@@ -1329,7 +1387,6 @@ static int64_t g_jcms_n[DM_PLAYERS][2];   // samples so far (the newest is g_jcm
 // The pointer each Joy-Con's sensor moves (Nmouse, below): its position on the game's pointer range, the movement and the state of the last sample
 static float g_nm_pos[DM_PLAYERS][2][2]; static int32_t g_nm_d[DM_PLAYERS][2][2]; static uint32_t g_nm_state[DM_PLAYERS][2];
 static int g_nm_last[DM_PLAYERS] = {[0 ... DM_PLAYERS - 1] = -1};   // the Joy-Con last used on a surface: the player's pointer, also while it is lifted
-static int g_nmouse_range[2];
 #define NMOUSE_SCALE 0.25f   // pointer pixels per sensor count (a slow 10 cm slide is about 6,000 counts: about 1,500 pixels)
 void dm_joy_mouse(int p, int side, int32_t dx, int32_t dy, uint32_t state) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
@@ -1642,9 +1699,25 @@ HLE_FORCE("_ZN2nn3hid22GetNmousePointerRangesEPiS1_", "Joy-Con mouse pointer ran
 HLE_FORCE("_ZN2nn3hid28SetNmousePointerMovementAreaEiiii", "Joy-Con mouse pointer area: no device to apply it to", void, h_hid_NmouseArea, int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 HLE_FORCE("_ZN2nn3hid21RestrictNmousePointerEffff", "Joy-Con mouse pointer restriction: no device to apply it to", void, h_hid_NmouseRestrict, float a, float b, float c, float d) { (void)a; (void)b; (void)c; (void)d; }
 HLE_FORCE("_ZN2nn3hid34SetNmouseButtonConfigStandardMouseERKNS0_31NmouseButtonConfigStandardMouseE", "USB mouse buttons: no mouse on the host", void, h_hid_NmouseCfgM, const void *c) { (void)c; }
-HLE_FORCE("_ZN2nn3hid28GetStandardMouseNmouseHandleEPNS0_12NmouseHandleE", "USB mouse handle: none (no mouse on the host)", bool, h_hid_NmouseStd, uint64_t *out) { (void)out; return false; }
-HLE_FORCE("_ZN2nn3hid19EnableNmousePointerENS0_12NmouseHandleEb", "mouse pointer on / off: the merged handle and a Joy-Con's take it", bool, h_hid_NmouseEnable, uint64_t h, unsigned on) { (void)on; int sd; return h == 0 || nmouse_of(h, &sd) >= 0; }
-HLE_FORCE("_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", "mouse pointer position: a Joy-Con's pointer moves there; the merged handle takes it, with no device", bool, h_hid_NmousePos, uint64_t h, int x, int y) {
+HLE_FORCE("_ZN2nn3hid28GetStandardMouseNmouseHandleEPNS0_12NmouseHandleE", "USB mouse handle: host desktop mouse when connected", bool, h_hid_NmouseStd, uint64_t *out) {
+    pthread_mutex_lock(&g_mouse_mu);
+    int conn = g_host_mouse_conn;
+    pthread_mutex_unlock(&g_mouse_mu);
+    if (!conn) return false;
+    if (out) *out = NMOUSE_STD_HANDLE;
+    return true;
+}
+HLE_FORCE("_ZN2nn3hid19EnableNmousePointerENS0_12NmouseHandleEb", "mouse pointer on / off: the merged handle, host mouse and a Joy-Con's take it", bool, h_hid_NmouseEnable, uint64_t h, unsigned on) { (void)on; int sd; return h == 0 || h == NMOUSE_STD_HANDLE || nmouse_of(h, &sd) >= 0; }
+HLE_FORCE("_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", "mouse pointer position: a Joy-Con's or host mouse pointer moves there", bool, h_hid_NmousePos, uint64_t h, int x, int y) {
+    if (h == NMOUSE_STD_HANDLE) {
+        pthread_mutex_lock(&g_mouse_mu);
+        if (g_host_mouse_n > 0) {
+            HostMouseState *cur = &g_host_mouse[(g_host_mouse_n - 1) % HOST_MOUSE_RING];
+            cur->x = x; cur->y = y;
+        }
+        pthread_mutex_unlock(&g_mouse_mu);
+        return true;
+    }
     int side, p = nmouse_of(h, &side);
     if (jcms_log_due(5)) LOG("hid nmouse: SetNmousePointerPosition %#llx %d,%d (%s)", (unsigned long long)h, x, y, p >= 0 ? "a Joy-Con's" : "no device");
     if (p < 0) return h == 0;
@@ -1655,10 +1728,25 @@ HLE_FORCE("_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", "mouse p
 // requires; bit 0 here: on a surface)
 typedef struct { int64_t unk0, sampling; int32_t x, y, dx, dy, wheel_x, wheel_y; uint32_t buttons, attributes; } NmouseState;
 _Static_assert(sizeof(NmouseState) == 48, "NmouseState");
-HLE_FORCE("_ZN2nn3hid14GetNmouseStateEPNS0_11NmouseStateENS0_12NmouseHandleE", "mouse state: a Joy-Con's pointer; none for the merged handle (no device)", bool, h_hid_NmouseState, void *out, uint64_t h) {
+HLE_FORCE("_ZN2nn3hid14GetNmouseStateEPNS0_11NmouseStateENS0_12NmouseHandleE", "mouse state: a Joy-Con's pointer or host desktop mouse when connected", bool, h_hid_NmouseState, void *out, uint64_t h) {
+    if (!out) return false;
+    if (h == NMOUSE_STD_HANDLE || h == 0) {
+        pthread_mutex_lock(&g_mouse_mu);
+        int ok = g_host_mouse_conn && g_host_mouse_n > 0;
+        HostMouseState hm = ok ? g_host_mouse[(g_host_mouse_n - 1) % HOST_MOUSE_RING] : (HostMouseState){0};
+        pthread_mutex_unlock(&g_mouse_mu);
+        if (ok) {
+            NmouseState st = {0};
+            st.sampling = hm.sampling; st.x = hm.x; st.y = hm.y; st.dx = hm.dx; st.dy = hm.dy;
+            st.wheel_x = hm.wheel_x; st.wheel_y = hm.wheel_y; st.buttons = hm.buttons; st.attributes = hm.attributes;
+            memcpy(out, &st, sizeof st);
+            return true;
+        }
+        if (h == NMOUSE_STD_HANDLE) return false;
+    }
     int side, p = nmouse_of(h, &side);
     if (p < 0 && jcms_log_due(6)) LOG("hid nmouse: state %#llx: no device", (unsigned long long)h);
-    if (p < 0 || !out) return false;
+    if (p < 0) return false;
     NmouseState st = {0};
     uint64_t b = atomic_load(&g_joy_btn[p][side]);
     st.buttons = side ? ((b & DM_BTN_R) ? 1u : 0u) | ((b & DM_BTN_ZR) ? 2u : 0u) : ((b & DM_BTN_L) ? 1u : 0u) | ((b & DM_BTN_ZL) ? 2u : 0u);
@@ -1774,9 +1862,22 @@ HLE_FORCE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14
 // Values queued by the vibration graph (VibrationNode::Update) reach it from the sdk's internal FlushEnqueuedVibrationValues through the PLT, into the hid service proxy (sm abort). Metroid Dread
 // sets handles on its VibrationTargets even when the host reports 0 devices, so values get queued; return success and the flush clears its count as usual
 HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", "vibration batch: update all channels atomically", Result, h_hid_SendVibs, const uint32_t *h, const dm_vibration *v, int n) { vib_send(h, v, n); return RES_OK; }
-// Mouse / keyboard: not connected
-HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse; not provided by the host", void, h_hid_InitMouse, void) {}
-HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: 0 entries", int, h_hid_MouseStates, void *out, int n) { (void)out; (void)n; return 0; }
+// Host desktop mouse (when dm_mouse_set reports connected) or not connected (0 entries)
+HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse initialized", void, h_hid_InitMouse, void) {}
+HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: host mouse history when connected, else 0", int, h_hid_MouseStates, void *out, int n) {
+    if (!out || n <= 0) return 0;
+    pthread_mutex_lock(&g_mouse_mu);
+    int conn = g_host_mouse_conn;
+    int64_t have = g_host_mouse_n;
+    int k = 0;
+    if (conn && have > 0) {
+        HostMouseState *dst = out;
+        for (; k < n && k < HOST_MOUSE_RING && have - k > 0; k++)
+            dst[k] = g_host_mouse[(have - 1 - k) % HOST_MOUSE_RING];
+    }
+    pthread_mutex_unlock(&g_mouse_mu);
+    return k;
+}
 // SDK 20.5.3's MouseHandle overloads dispatch the ordinary mouse (GetMouseHandle returns 0) to the same operations.
 // The debug mouse has no samples on the host either. GetMouseHandle itself makes a value without HID IPC and runs in the SDK.
 HLE_FORCE("_ZN2nn3hid15InitializeMouseERKNS0_11MouseHandleE", "mouse initialization by handle", void, h_hid_InitMouseHandle, const uint32_t *handle) {
@@ -1785,7 +1886,16 @@ HLE_FORCE("_ZN2nn3hid15InitializeMouseERKNS0_11MouseHandleE", "mouse initializat
 HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEiRKNS0_11MouseHandleE", "mouse states by handle", int, h_hid_MouseStatesHandle,
           void *out, int n, const uint32_t *handle) { (void)handle; return h_hid_MouseStates(out, n); }
 // Single state (13 Sentinels calls it every frame; without the hook the sdk aborts on its uninitialized mouse resource): MouseState is 0x28 bytes {sampling number i64, x, y, dx, dy, wheel dx, dy, buttons, attributes}; attributes 0 = not connected
-HLE_FORCE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", "mouse state: not connected (MouseState 0x28 bytes zeroed)", void, h_hid_MouseState, void *s) {
+HLE_FORCE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", "mouse state: host desktop mouse when connected, else zeroed", void, h_hid_MouseState, void *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_mouse_mu);
+    if (g_host_mouse_conn && g_host_mouse_n > 0) {
+        HostMouseState cur = g_host_mouse[(g_host_mouse_n - 1) % HOST_MOUSE_RING];
+        pthread_mutex_unlock(&g_mouse_mu);
+        memcpy(s, &cur, sizeof cur);
+        return;
+    }
+    pthread_mutex_unlock(&g_mouse_mu);
     memset(s, 0, 0x28); ((int64_t *)s)[0] = atomic_fetch_add(&g_sampling, 1) + 1;
 }
 HLE_FORCE("_ZN2nn3hid18InitializeKeyboardEv", "keyboard; not provided by the host", void, h_hid_InitKbd, void) {}
